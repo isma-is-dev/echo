@@ -157,7 +157,11 @@ def minicpm_body(full, target, *, scores=False, detail=False, use_lora=True):
 
 def digit_confidence(choice):
     """Weakest coordinate token, ignoring digits in the target name and separators."""
-    answer = choice["message"]["content"].rsplit(" | ", 1)[-1].strip()
+    message = choice.get("message")
+    content = message.get("content") if isinstance(message, dict) else None
+    if not isinstance(content, str):
+        return None
+    answer = content.rsplit(" | ", 1)[-1].strip()
     if not re.fullmatch(r"[0-9]{3} [0-9]{3}(?: to [0-9]{3} [0-9]{3})?", answer):
         return None
     expected = re.sub("[^0-9]", "", answer)
@@ -182,8 +186,15 @@ async def minicpm_look(client, body, observe=None):
     data = r.json()
     if observe:
         observe(data)
-    choice = data["choices"][0]
-    m = re.fullmatch(r"\s*([0-9]{1,3})\s+([0-9]{1,3})\s*", choice["message"].get("content") or "")
+    choices = data.get("choices") if isinstance(data, dict) else None
+    if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+        return None, None
+    choice = choices[0]
+    message = choice.get("message")
+    content = message.get("content") if isinstance(message, dict) else None
+    if not isinstance(content, str):
+        return None, None
+    m = re.fullmatch(r"\s*([0-9]{1,3})\s+([0-9]{1,3})\s*", content)
     if not m:
         return None, None
     return tuple((int(n) + 0.5) / 1000 for n in m.groups()), digit_confidence(choice)

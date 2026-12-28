@@ -98,3 +98,27 @@ def test_minicpm_zoom_gate_and_native_projection():
             assert seen[1]["lora"] == seen[0]["lora"]
             # the close-up asks exactly what training asks (REPORT-14): no "zoomed view" wording
             assert seen[1]["messages"][0]["content"][1]["text"] == seen[0]["messages"][0]["content"][1]["text"]
+
+
+def test_minicpm_malformed_response_is_a_miss_not_an_exception():
+    from freefall.live.swoop import minicpm_look
+
+    async def lookup(payload):
+        def handle(_req):
+            return httpx.Response(200, json=payload)
+
+        async with httpx.AsyncClient(base_url="http://local/v1", transport=httpx.MockTransport(handle)) as client:
+            return await minicpm_look(client, {})
+
+    for payload in (
+        {},
+        {"choices": []},
+        {"choices": [None]},
+        {"choices": [{"message": None}]},
+        {"choices": [{"message": {"content": [{"text": "500 250"}]}}]},
+        {"choices": [{"message": {"content": "click 500 250"}}]},
+    ):
+        assert asyncio.run(lookup(payload)) == (None, None)
+    point, confidence = asyncio.run(lookup({"choices": [{"message": {"content": "500 250"}}]}))
+    assert point == (0.5005, 0.2505)
+    assert confidence is None
