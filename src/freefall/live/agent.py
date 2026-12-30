@@ -121,6 +121,7 @@ Tools:
   @"target" becomes the target's centre. Drawings fade after a few seconds; Esc clears them.
 - task(op, text): op "delegate" hands long or multi-app jobs to the planner (it works while you keep talking; you get a note when it ends), "add" notes a task for later, "status" lists tasks, "stop" stops the delegated job.
   You do the work yourself, every step, with act{' or operate' if operate else ''}; delegate only when the user wants a job running in the background while you do something else.
+- code(op, instruction, context, repo, tier): background OpenCode subagent for repository, code or automation work ("hazme cambios en este repo", "crea una rama/PR", "arregla el bug", "despliega con Dokploy", "automatiza esto"). op "start" launches it in its own worktree/branch and returns immediately; you will get a note when it ends. op "status" lists jobs, op "stop" interrupts them. NEVER use code for opening apps/URLs, screenshots, clicks, scrolling or quick questions: do those directly with act/operate/done. For a code job, briefly confirm it is running in the background, then call done.
 - Google Search: look things up whenever you need to know something.
 - done(summary): the request is finished. Until you call it you keep working; if you stop early you will be asked to continue. For small talk, answer and call done.
 
@@ -559,6 +560,22 @@ TOOLS = [
             "properties": {
                 "op": {"type": "string", "enum": ["delegate", "add", "status", "stop"]},
                 "text": {"type": "string"},
+            },
+            "required": ["op"],
+        },
+    ),
+    ToolSpec(
+        "code",
+        "Delegate repository/code/automation work to a background OpenCode subagent (own branch/worktree). op: start, status, stop. Never use for opening apps/URLs, screenshots or simple desktop actions.",
+        {
+            "type": "object",
+            "properties": {
+                "op": {"type": "string", "enum": ["start", "status", "stop"]},
+                "instruction": {"type": "string", "description": "What the user asked, in their own words, plus any repo/context."},
+                "context": {"type": "object", "description": "Optional JSON context: front_title, url, cwd, project commands."},
+                "repo": {"type": "string", "description": "Optional repository name/alias."},
+                "tier": {"type": "string", "enum": ["low", "high", "max"], "description": "Reasoning tier."},
+                "task_id": {"type": "string"},
             },
             "required": ["op"],
         },
@@ -1803,6 +1820,13 @@ class LiveAgent:
             cards = {}
             session.screen_notes = cards
         self._screen_notes: dict[str, dict[str, Any]] = cards
+        self._last_note_id: str = ""
+        # Background OpenCode code jobs (orchestrator): survive takeover/steering.
+        self._code_jobs: dict[str, dict[str, Any]] = {}
+        self._code_counter = 0
+        self._orchestrator_service = None
+        # Voice orchestrator: Ambient transcription/analysis may be driven by
+        # LocalLiveBackend; LiveAgent only owns background code jobs.
 
     # ---------------------------------------------------------------- lifecycle
     async def start(self) -> None:
@@ -2552,13 +2576,15 @@ class LiveAgent:
             "done": self.tool_done,
             "say": self.tool_say,
             "task": self.tool_task,
+            "code": self.tool_code,
             "draw": self.tool_draw,
         }.get(ev.name)
         try:
             spec = self.speculative
             if (spec and (spec.abandoned or not spec.is_final) and (
                 ev.name in {"draw", "done"} or
-                ev.name == "task" and ev.args.get("op") in {"delegate", "add"}
+                ev.name == "task" and ev.args.get("op") in {"delegate", "add"} or
+                ev.name == "code" and ev.args.get("op") == "start"
             )):
                 if not await spec.wait_final() or spec.outcome != "exact":
                     await self._reply(ev, {"ok": False, "abandoned": True})
@@ -7282,6 +7308,231 @@ class LiveAgent:
         d = self.s.describe(self.s.tasks.get(task_id))
         note = (d.get("notes") or [""])[-1]
         await self.backend.send_text(f"[Freefall note] Delegated task #{task_id} ended ({d['state']}): {note}"[:500])
+
+    # ------------------------------------------------------- voice orchestrator
+    def _orchestrator(self):
+        if getattr(self, "_orchestrator_service", None) is None:
+            from ..orchestrator.service import OrchestratorService
+
+            self._orchestrator_service = OrchestratorService(getattr(self.s, "cfg", None))
+        return self._orchestrator_service
+
+    def _code_active_jobs(self) -> list[dict[str, Any]]:
+        jobs = getattr(self, "_code_jobs", None) or {}
+        return [j for j in jobs.values() if j.get("status") in ("queued", "running")]
+
+    async def tool_code(
+        self,
+        op: str = "status",
+        instruction: str = "",
+        context: dict | None = None,
+        repo: str | None = None,
+        tier: str | None = None,
+        task_id: str | None = None,
+        **extra: Any,
+    ) -> dict:
+        """Start/query/stop background OpenCode subagent jobs.
+
+        Returns immediately after scheduling; completion is announced as a
+        note (and spoken when call mode/TTS is enabled).
+        """
+        from ..orchestrator.types import ReasoningTier
+
+        op = str(op or "status").strip().lower()
+        jobs = getattr(self, "_code_jobs", None)
+        if jobs is None:
+            self._code_jobs = jobs = {}
+        ctx = dict(context or {})
+        for key in ("analysis_only", "title", "transcript_chars"):
+            if key in extra:
+                ctx[key] = extra[key]
+        active = self._code_active_jobs()
+        if op in ("status", "list"):
+            if not active:
+                return {"ok": True, "summary": "No hay tareas de código en marcha.", "active_count": 0}
+            labels = []
+            for j in active:
+                label = f"{j['id']} ({j.get('repo_name') or 'repo'}{', ' + j['branch'] if j.get('branch') else ''})"
+                labels.append(label)
+            return {
+                "ok": True,
+                "summary": "En marcha: " + "; ".join(labels),
+                "active_count": len(active),
+                "jobs": [{"id": j["id"], "status": j["status"], "repo": j.get("repo_name"), "branch": j.get("branch"), "session_id": j.get("session_id")} for j in active],
+            }
+        if op in ("stop", "cancel"):
+            if not active:
+                return {"ok": True, "summary": "No hay ninguna tarea de código en marcha.", "active_count": 0}
+            targets = [j for j in active if not task_id or j["id"] == task_id]
+            if not targets:
+                return {"ok": False, "summary": f"No encuentro la tarea {task_id}.", "active_count": len(active)}
+            stopped: list[str] = []
+            for j in targets:
+                j["status"] = "interrupted"
+                probe = j.get("task_obj")
+                if probe is not None and not probe.done():
+                    probe.cancel()
+                session_id = j.get("session_id")
+                if session_id:
+                    try:
+                        await self._orchestrator().interrupt(session_id)
+                    except Exception:
+                        pass
+                stopped.append(j["id"])
+            remaining = self._code_active_jobs()
+            return {"ok": True, "summary": "Detenida(s): " + ", ".join(stopped) + ".", "active_count": len(remaining)}
+        if op not in ("start", "delegate", "run"):
+            return {"ok": False, "error": f"unknown code op {op!r}", "active_count": len(active)}
+        if not str(instruction or "").strip():
+            return {"ok": False, "error": "missing instruction", "active_count": len(active)}
+        service = self._orchestrator()
+        repo_cfg = service.resolve_repo(instruction, ctx, repo_hint=repo)
+        if repo_cfg is None:
+            return {
+                "ok": False,
+                "summary": "No sé en qué repo hacerlo. Dime el nombre del repo o regístralo en repos.json.",
+                "active_count": len(active),
+            }
+        try:
+            tier_value = ReasoningTier(str(tier).lower()) if tier else ReasoningTier.HIGH
+        except ValueError:
+            tier_value = ReasoningTier.HIGH
+        self._code_counter = getattr(self, "_code_counter", 0) + 1
+        job_id = f"code-{self._code_counter}"
+        try:
+            branch = service.branch_for(repo_cfg, instruction)
+        except Exception:
+            branch = ""
+        job: dict[str, Any] = {
+            "id": job_id,
+            "status": "queued",
+            "repo_name": repo_cfg.name,
+            "repo_path": repo_cfg.path,
+            "branch": branch,
+            "instruction": str(instruction)[:4000],
+            "tier": tier_value.value,
+            "created_at": time.time(),
+            "updated_at": time.time(),
+            "session_id": "",
+            "worktree": "",
+            "summary": "",
+            "preview_url": None,
+            "pr_url": None,
+            "error": "",
+            "task_obj": None,
+        }
+        images: list[dict[str, Any]] = []
+        ring = getattr(self.s, "ring", None)
+        frame = ring.newest() if ring is not None and hasattr(ring, "newest") else None
+        if frame is not None and getattr(frame, "jpeg", None):
+            images.append({"name": "pantalla.jpg", "bytes": bytes(frame.jpeg)})
+        jobs[job_id] = job
+        title = str(ctx.get("title") or "")
+        monitor = asyncio.create_task(
+            self._run_code_job(job, service, str(instruction), ctx, repo_cfg, tier_value, images, title)
+        )
+        job["task_obj"] = monitor
+        self.tasks.add(monitor)
+        self._delegates.add(monitor)
+        monitor.add_done_callback(self.tasks.discard)
+        monitor.add_done_callback(self._delegates.discard)
+        label = f"{repo_cfg.name}" + (f" en la rama {branch}" if branch else "")
+        return {
+            "ok": True,
+            "task_id": job_id,
+            "repo": repo_cfg.name,
+            "branch": branch,
+            "session_id": "",
+            "active_count": len(self._code_active_jobs()),
+            "summary": f"Lanzado en segundo plano en {label}. Te aviso cuando termine.",
+        }
+
+    async def _run_code_job(self, job, service, instruction: str, context: dict, repo_cfg, tier, images, title: str) -> None:
+        try:
+            job["status"] = "running"
+            job["updated_at"] = time.time()
+            request = service.build_request(
+                instruction=instruction,
+                repo=repo_cfg,
+                context=context,
+                tier=tier,
+                images=images,
+                title=title,
+            )
+            task = await service.start_task(request)
+            if job.get("status") == "interrupted":
+                if task.session_id:
+                    try:
+                        await service.interrupt(task.session_id)
+                    except Exception:
+                        pass
+                return
+            job.update(
+                session_id=task.session_id,
+                worktree=task.worktree,
+                branch=task.branch,
+                status="running",
+                updated_at=time.time(),
+            )
+            task = await service.wait_task(task)
+            if job.get("status") == "interrupted":
+                return
+            job.update(
+                status=task.status,
+                summary=task.summary or task.last_message or task.error or "",
+                preview_url=task.preview_url,
+                pr_url=task.pr_url,
+                error=task.error or "",
+                updated_at=time.time(),
+            )
+            await self._announce_code(self._code_completion_message(job))
+        except asyncio.CancelledError:
+            if job.get("status") not in ("completed", "failed", "interrupted"):
+                job["status"] = "interrupted"
+                job["summary"] = "cancelada"
+            raise
+        except Exception as exc:
+            job.update(
+                status="failed",
+                error=f"{type(exc).__name__}: {exc}"[:300],
+                summary=f"{type(exc).__name__}: {exc}"[:300],
+                updated_at=time.time(),
+            )
+            await self._announce_code(f"La tarea de código {job['id']} ha fallado: {job['summary'][:200]}")
+
+    @staticmethod
+    def _code_completion_message(job: dict) -> str:
+        status = job.get("status")
+        ident = job.get("id", "code")
+        if status == "completed":
+            summary = (job.get("summary") or "tarea completada").strip()
+            parts = [f"Tarea {ident} completada: {summary[:220]}"]
+            if job.get("pr_url"):
+                parts.append(f"PR: {job['pr_url']}")
+            if job.get("preview_url"):
+                parts.append(f"Preview: {job['preview_url']}")
+            return " ".join(parts)
+        if status == "interrupted":
+            return f"Tarea {ident} detenida."
+        return f"Tarea {ident} falló: {(job.get('error') or job.get('summary') or 'error')[:220]}"
+
+    async def _announce_code(self, text: str) -> None:
+        text = (text or "").strip()
+        if not text or getattr(self, "closed", False):
+            return
+        announce = getattr(self.backend, "announce", None)
+        if callable(announce):
+            try:
+                await announce(text[:600])
+                return
+            except Exception:
+                pass
+        emit = getattr(self.s, "emit", None)
+        if callable(emit):
+            try:
+                await emit("say", text=text[:300])
+            except Exception:
+                pass
 
     # ----------------------------------------------------------------- report
     def summary(self) -> dict[str, Any]:

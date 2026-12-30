@@ -87,6 +87,7 @@ Under the hood, Echo is a small Rust app for Windows (the cloud at the top of th
 - **Natural On-Device Voice**: Local CPU speech recognition (**Parakeet v3**) with Adaptive End-of-Turn detection + local 24 kHz neural voice (**Kokoro-82M ONNX** with GPL-free `misaki[en]` dictionary G2P).
 - **Self-Control Commands**: Say *"hide yourself"*, *"show yourself"* (or *"unhide"*, *"come back"*), *"stop listening"*, *"be quiet"*, *"unmute"*, or *"clear notes"* (English or Spanish) to control Echo directly without touching your active app.
 - **Safety Gates Always On**: Sending messages/emails, submitting forms, deleting files, and interacting with password/credential fields are gated behind explicit on-screen confirmation pills and UIA password masking.
+- **Voice Orchestrator (local fork)**: Keeps instant desktop commands in Echo's fast local loop, delegates repo/code/automation requests to background OpenCode subagents in their own worktree/branch, records ambient conversation transcripts when asked, and can speak Castilian Spanish in optional call mode. See [`docs/VOICE_ORCHESTRATOR.md`](docs/VOICE_ORCHESTRATOR.md).
 
 ---
 

@@ -25,6 +25,9 @@ from ..early_start import (
     final_confirms_partial,
 )
 from ..types import Frame, ToolSpec
+from ..orchestrator.router import IntentRouter
+from ..orchestrator.transcript import TranscriptionController
+from ..orchestrator.types import InteractionMode, Route
 from . import media
 from .base import LiveEvent
 from .pending import InstantPlan, InstantScroll
@@ -35,6 +38,25 @@ POPUP_RETRIES = 3  # a warning still on screen says what went wrong: worth more 
 
 QUESTION_S = 120.0  # how long a question Echo asked waits for its answer
 NOISE = {"thank you", "thanks", "you", "bye", "okay", "ok", "hmm", "uh", "um"}
+
+# Voice orchestrator commands (Fase 1-3): transcribe/stop and background code jobs.
+_STOP_TRANSCRIBE_RE = re.compile(
+    r"^\s*(?:vale[,.]?\s*)?(?:deja|para|termina|finaliza|stop|end)\s+(?:de\s+)?"
+    r"(?:transcribir|transcripci[oó]n|transcribing|transcription)\b",
+    re.I,
+)
+_CODE_STATUS_RE = re.compile(
+    r"\b(?:c[oó]mo\s+va\s+(?:la\s+tarea|el\s+subagente|el\s+repo)|"
+    r"estado\s+(?:de\s+la\s+tarea|del\s+subagente)|"
+    r"qu[eé]\s+tareas?\s+(?:hay|tengo)|task\s+status|status\s+of\s+the\s+(?:task|subagent))\b",
+    re.I,
+)
+_CODE_STOP_RE = re.compile(
+    r"\b(?:para|cancela|det[eé]n|stop|cancel)\b.{0,30}\b(?:tarea|subagente|repo|task|subagent|code)\b|"
+    r"\b(?:tarea|subagente|task|subagent)\b.{0,30}\b(?:para|cancela|det[eé]n|stop|cancel)\b",
+    re.I,
+)
+_GENERIC_STATUS_RE = re.compile(r"^\s*[¿¡]?\s*c[oó]mo\s+va(?:\s+(?:esto|eso|ello))?\s*[?!.]*\s*$", re.I)
 
 
 _SELF_CTRL_PATTERNS: list[tuple[str, str]] = [
@@ -229,8 +251,29 @@ class LocalLiveBackend:
     # Echo: a question in a reply while working does not stop the task.
     keeps_working_on_questions = True
 
-    def __init__(self, model: str = "owl", stt=None, tts=None, interpreter=None, *, early_start: bool = True):
+    def __init__(
+        self,
+        model: str = "owl",
+        stt=None,
+        tts=None,
+        interpreter=None,
+        *,
+        early_start: bool = True,
+        mode: str | InteractionMode = InteractionMode.ACTIVE,
+        orchestrator_enabled: bool = True,
+        call_mode: bool = True,
+    ):
         self.model = model or "owl"
+        try:
+            initial_mode = mode if isinstance(mode, InteractionMode) else InteractionMode(str(mode).lower())
+        except ValueError:
+            initial_mode = InteractionMode.ACTIVE
+        self.router = IntentRouter(initial_mode)
+        self.transcription = TranscriptionController()
+        self.orchestrator_enabled = bool(orchestrator_enabled)
+        self.call_mode = bool(call_mode)
+        self._code_active = False
+        self._pre_transcribe_mode = initial_mode if initial_mode is not InteractionMode.TRANSCRIBE else InteractionMode.ACTIVE
         # The Live agent (set by it): hold(), steer(), stop_task(),
         # open_confirm(), voice_confirm(), recent_steps().
         self.host = None
@@ -433,6 +476,7 @@ class LocalLiveBackend:
             or self._closed
             or self._busy
             or self.listening()
+            or self.transcription.active
             or gen != self._clauses.generation
             or gen == self._finalizing_gen
             or self._spec_gen == gen
@@ -757,6 +801,18 @@ class LocalLiveBackend:
             return
         if (about := about_learning(goal)) is not None and hasattr(self.host, "learned"):
             await self._about_learning(*about)
+        # Ambient transcription mode: while active, utterances are recorded
+        # instead of executed. A stop phrase closes it and delegates analysis.
+        if self.transcription.active:
+            if _STOP_TRANSCRIBE_RE.search(goal):
+                await self._finish_transcription()
+                return
+            self.transcription.feed(goal, speaker="otro", final=True)
+            self._busy = False
+            if self.host is not None:
+                self.host.hold(False)
+            await self._q.put(LiveEvent("transcript_in", text=goal, final=True))
+            await self._q.put(LiveEvent("turn_complete"))
             return
         self_action = classify_self_control(goal)
         if self_action is not None:
@@ -766,6 +822,8 @@ class LocalLiveBackend:
             return
         if getattr(self.host, "last_replay", None) is not None:
             self.host.last_replay = None  # "forget that" is about the task just done
+        if self.orchestrator_enabled and await self._handle_orchestrator(goal):
+            return
         self._goal, self._tries, self._busy = goal, 0, True
         lines = self._instant_lines(goal) or await self._named_clicks(goal)
         if lines:
@@ -861,6 +919,103 @@ class LocalLiveBackend:
         title = next(iter(hits.values()))
         return InstantPlan([f'click @"{n}"' for n in ([title] if '"' not in title else [names[0]]) + names[1:]])
 
+    def _orchestrator_context(self) -> dict:
+        """Small JSON-serialisable context snapshot for routing / OpenCode."""
+        s = getattr(self.host, "s", None)
+        state = getattr(s, "state", None)
+        ctx: dict = {}
+        if isinstance(state, dict):
+            for key in ("front_title", "front_program", "front_url", "url", "cwd", "path"):
+                value = state.get(key)
+                if isinstance(value, str) and value.strip():
+                    ctx[key] = value.strip()[:500]
+        target = getattr(s, "target_app", None) if s is not None else None
+        if isinstance(target, str) and target.strip():
+            ctx.setdefault("target_app", target.strip()[:200])
+        return ctx
+
+    async def _handle_orchestrator(self, goal: str) -> bool:
+        """Route voice/text before the GUI planner. Returns True when handled.
+
+        Instant desktop actions and quick answers keep the existing Echo path
+        unchanged; only background code jobs, transcription and ambient ignore
+        are intercepted here.
+        """
+        mode = self.router.mode_command(goal)
+        if mode is not None:
+            if mode is InteractionMode.TRANSCRIBE:
+                if self.router.mode is not InteractionMode.TRANSCRIBE:
+                    self._pre_transcribe_mode = self.router.mode
+                self.transcription.start(self._orchestrator_context())
+                self.router.set_mode(InteractionMode.TRANSCRIBE)
+                await self._say("Vale, estoy transcribiendo. Di 'deja de transcribir' para terminar.")
+                return True
+            self.router.set_mode(mode)
+            await self._say(f"Modo {mode.value}.", done=True)
+            return True
+        ctx = self._orchestrator_context()
+        decision = self.router.classify(goal, context=ctx)
+        if decision.route is Route.IGNORE and decision.reason == "ambient":
+            self._busy = False
+            if self.host is not None:
+                self.host.hold(False)
+            await self._q.put(LiveEvent("turn_complete"))
+            return True
+        # Explicit status/stop of background code tasks.
+        if _CODE_STATUS_RE.search(goal) or _CODE_STOP_RE.search(goal) or (self._code_active and _GENERIC_STATUS_RE.match(goal)):
+            op = "stop" if _CODE_STOP_RE.search(goal) else "status"
+            self._goal, self._tries, self._busy = goal, 0, True
+            await self._call("code", {"op": op, "instruction": goal, "context": ctx, "tier": "low"})
+            return True
+        if decision.route is Route.TRANSCRIPTION:
+            if self.router.mode is not InteractionMode.TRANSCRIBE:
+                self._pre_transcribe_mode = self.router.mode
+            self.transcription.start(ctx)
+            self.router.set_mode(InteractionMode.TRANSCRIBE)
+            await self._say("Vale, estoy transcribiendo. Di 'deja de transcribir' para terminar.")
+            return True
+        if decision.route is Route.SUBAGENT:
+            self._goal, self._tries, self._busy = goal, 0, True
+            args = {
+                "op": "start",
+                "instruction": goal,
+                "context": ctx,
+                "tier": decision.tier.value,
+            }
+            if decision.repo:
+                args["repo"] = decision.repo
+            if decision.needs_confirmation:
+                args["needs_confirmation"] = True
+            await self._call("code", args)
+            return True
+        return False
+
+    async def _finish_transcription(self) -> None:
+        markdown = self.transcription.stop()
+        self.router.set_mode(getattr(self, "_pre_transcribe_mode", InteractionMode.ACTIVE))
+        ctx = self._orchestrator_context()
+        ctx.update(self.transcription.analysis_request_context())
+        prompt = self.transcription.build_analysis_prompt(ctx)
+        self._goal, self._tries, self._busy = "Analizar conversación", 0, True
+        await self._call(
+            "code",
+            {
+                "op": "start",
+                "instruction": prompt,
+                "context": ctx,
+                "tier": "high",
+                "analysis_only": True,
+                "title": "Analizar conversación",
+                "transcript_chars": len(markdown),
+            },
+        )
+
+    async def announce(self, text: str) -> None:
+        """Background job completion/status note: show (and speak if enabled)."""
+        if self._closed or not text:
+            return
+        await self._say(text, done=False)
+
     def _instant_lines(self, goal: str) -> list[str] | None:
         if _SHOW_ME.search(goal):
             return None  # "show me where X is": the planner points at it (note.show)
@@ -949,7 +1104,7 @@ class LocalLiveBackend:
             said(text)
         # A bare "Done." is never spoken ("that's annoying", 2026-12-23): the check by the arrow is enough.
         bare = text.strip().rstrip(".!").lower() in ("done", "all done", "hecho", "listo")
-        if self.tts is not None and not bare and not getattr(self, "_muted", False):
+        if self.tts is not None and self.call_mode and not bare and not getattr(self, "_muted", False):
             try:
                 pcm = await self.tts(text)
                 for i in range(0, len(pcm), 9600):  # 200 ms chunks at 24 kHz
@@ -979,6 +1134,14 @@ class LocalLiveBackend:
                 return
             self._spec_call_id = ""
         if result.get("abandoned"):
+            return
+        if phase == "code":
+            self._code_active = bool(result.get("active_count", False))
+            self._busy = False
+            if result.get("ok"):
+                await self._say(summary or "Hecho.")
+            else:
+                await self._say(f"No pude hacerlo: {summary[:200] or 'error'}.")
             return
         if phase == "act":
             error = str(result.get("error") or "")
@@ -1102,6 +1265,20 @@ def create(model: str, config, **kw) -> LocalLiveBackend:
     early_start = config is None or (
         getattr(config, "early_start", "auto") != "off" and getattr(config, "stt_early", "auto") != "off"
     )
-    backend = LocalLiveBackend(model, stt=http_stt, tts=http_tts, interpreter=interpreter, early_start=early_start)
+    mode = getattr(config, "orchestrator_mode", InteractionMode.ACTIVE) if config is not None else InteractionMode.ACTIVE
+    enabled = bool(getattr(config, "orchestrator_enabled", True)) if config is not None else True
+    call_mode = bool(getattr(config, "orchestrator_call_mode", False)) if config is not None else True
+    if not call_mode:
+        call_mode = str(os.environ.get("ECHO_CALL_MODE", "")).strip().lower() in ("1", "true", "yes", "on")
+    backend = LocalLiveBackend(
+        model,
+        stt=http_stt,
+        tts=http_tts,
+        interpreter=interpreter,
+        early_start=early_start,
+        mode=mode,
+        orchestrator_enabled=enabled,
+        call_mode=call_mode,
+    )
     backend.pause_stt = getattr(config, "stt_early", "auto") != "off"
     return backend

@@ -5,7 +5,9 @@ POST /speak with UTF-8 text -> raw mono PCM16LE at 24 kHz:
   - English: Kokoro-82M ONNX (Apache-2.0, local CPU via onnxruntime, misaki[en]
     dictionary G2P with fallback=None to avoid GPL espeak-ng), falling back to
     Piper only if Kokoro weights are missing or an OOV token cannot be phonemized.
-  - Spanish: Piper (es_ES-davefx-medium.onnx) — never Windows SAPI.
+  - Spanish: Kokoro-82M ONNX with voices-v1.0-es.bin + Misaki Spanish G2P
+    when installed, falling back to Piper (es_ES-davefx-medium.onnx) — never
+    Windows SAPI.
 Uses Freefall's own Parakeet v3 (ONNX, CPU, hash-checked install,
 ~0.2 s for a 5 s request on a Ryzen 5 7600). Listens on 127.0.0.1 only.
 Run with freefall-src\\.venv\\Scripts\\python.exe (it has onnx-asr).
@@ -23,8 +25,19 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "freefall-src" / "src"))
+_ROOT = Path(__file__).resolve().parent.parent
+# Installed Echo keeps the package in freefall-src/src; a repo checkout uses src/.
+for _src in (_ROOT / "src", _ROOT / "freefall-src" / "src"):
+    if _src.is_dir() and str(_src) not in sys.path:
+        sys.path.insert(0, str(_src))
 from freefall.audio import local_speech as ls  # noqa: E402
+from freefall.audio.spanish_tts import (  # noqa: E402
+    detect_spanish,
+    kokoro_voice_files,
+    load_spanish_voice_config,
+    normalize_spanish_text,
+    piper_model_for,
+)
 
 PORT = 8793
 MAX_BYTES = 16_000 * 2 * 60  # one minute at 16 kHz
@@ -51,11 +64,14 @@ VOICES = Path(__file__).resolve().parent / "voices"
 KOKORO_DIR = VOICES / "kokoro"
 KOKORO_VOICE = os.environ.get("ECHO_KOKORO_VOICE", "af_heart")
 KOKORO_SPEED = float(os.environ.get("ECHO_KOKORO_SPEED", "1.05"))
+KOKORO_ES_VOICES = KOKORO_DIR / "voices-v1.0-es.bin"
 _voices: dict = {}
 _kokoro = None
 _kokoro_g2p = None
 _kokoro_failed = False
-SPANISH = re.compile(r"[áéíóúñ¿¡]|\b(el|la|los|las|de|que|y|en|un|una|está|listo|hecho|no he|he )\b", re.I)
+_kokoro_es = None
+_kokoro_es_g2p = None
+_kokoro_es_failed = False
 
 # Tech & app words absent from Misaki's standard English dictionary so Kokoro
 # speaks them naturally without needing GPL espeak-ng fallback.
@@ -127,32 +143,129 @@ def _speak_kokoro(text: str) -> bytes | None:
     return pcm
 
 
-def voice(lang: str):
-    if lang not in _voices:
+def _load_kokoro_es():
+    """Load Kokoro-82M ONNX with the Spanish voice pack + Misaki Spanish G2P."""
+    global _kokoro_es, _kokoro_es_g2p, _kokoro_es_failed
+    if _kokoro_es is not None and _kokoro_es_g2p is not None:
+        return _kokoro_es, _kokoro_es_g2p
+    if _kokoro_es_failed:
+        return None, None
+    model_path = kokoro_voice_files(KOKORO_DIR)["model"]
+    if not (model_path.is_file() and KOKORO_ES_VOICES.is_file()):
+        _kokoro_es_failed = True
+        return None, None
+    try:
+        from kokoro_onnx import Kokoro
+        from misaki import es as misaki_es
+
+        g2p = misaki_es.G2P()
+        kokoro = Kokoro(str(model_path), str(KOKORO_ES_VOICES))
+        _kokoro_es_g2p = g2p
+        _kokoro_es = kokoro
+        return _kokoro_es, _kokoro_es_g2p
+    except Exception:
+        _kokoro_es_failed = True
+        return None, None
+
+
+def _speak_kokoro_es(text: str, cfg=None) -> bytes | None:
+    cfg = cfg or load_spanish_voice_config()
+    normalized = normalize_spanish_text(text)
+    if not normalized:
+        return None
+    k, g2p = _load_kokoro_es()
+    if k is None or g2p is None:
+        return None
+    try:
+        import numpy as np
+
+        result = g2p(normalized)
+        phonemes = result[0] if isinstance(result, tuple) else result
+        if not phonemes:
+            return None
+        # Misaki marks out-of-vocabulary words with curly quotes/replacement.
+        if any(token in phonemes for token in ("\u2018", "\u2019", "\ufffd", "❓")):
+            return None
+        samples, sr = k.create(phonemes, voice=cfg.voice, speed=cfg.speed, is_phonemes=True)
+        pcm = (np.clip(samples, -1.0, 1.0) * 32767.0).astype("<i2").tobytes()
+        if sr != 24_000:
+            from freefall.live.base import resample_pcm16
+
+            pcm = resample_pcm16(pcm, sr, 24_000)
+        return pcm
+    except Exception:
+        return None
+
+
+def voice(lang: str, model: str | None = None):
+    name = model or piper_model_for(lang)
+    key = (lang, name)
+    if key not in _voices:
         from piper import PiperVoice
 
-        name = {"es": "es_ES-davefx-medium.onnx"}.get(lang, "en_US-lessac-medium.onnx")
-        _voices[lang] = PiperVoice.load(str(VOICES / name))
-    return _voices[lang]
+        _voices[key] = PiperVoice.load(str(VOICES / name))
+    return _voices[key]
 
 
-def speak(text: str) -> bytes:
+def _speak_piper(text: str, lang: str, model: str | None = None) -> bytes:
     from freefall.live.base import resample_pcm16
 
-    lang = "es" if len(SPANISH.findall(text)) >= 2 else "en"
-    if lang == "en" and os.environ.get("ECHO_TTS_ENGINE", "kokoro").lower() != "piper":
-        pcm = _speak_kokoro(text)
-        if pcm:
-            return pcm
-    v = voice(lang)
+    try:
+        v = voice(lang, model)
+    except Exception:
+        if model and model != piper_model_for(lang):
+            v = voice(lang)
+        else:
+            raise
     pcm = b"".join(c.audio_int16_bytes for c in v.synthesize(text))
     return resample_pcm16(pcm, v.config.sample_rate, 24_000)
 
 
+def speak(text: str, lang: str | None = None) -> bytes:
+    if lang is None:
+        lang = "es" if detect_spanish(text) else "en"
+    lang = str(lang).strip().lower()
+    if lang.startswith("es"):
+        cfg = load_spanish_voice_config()
+        clean = normalize_spanish_text(text)
+        if not clean:
+            return b""
+        if cfg.engine == "kokoro":
+            pcm = _speak_kokoro_es(clean, cfg)
+            if pcm:
+                return pcm
+        return _speak_piper(clean, "es", cfg.piper_model)
+    if os.environ.get("ECHO_TTS_ENGINE", "kokoro").lower() != "piper":
+        pcm = _speak_kokoro(text)
+        if pcm:
+            return pcm
+    return _speak_piper(text, "en")
+
+
+def _health_payload() -> dict:
+    cfg = load_spanish_voice_config()
+    engine = "kokoro" if _kokoro is not None else "piper"
+    es_engine = cfg.engine
+    if es_engine == "kokoro":
+        model_path = kokoro_voice_files(KOKORO_DIR)["model"]
+        if _kokoro_es_failed or not (model_path.is_file() and KOKORO_ES_VOICES.is_file()):
+            es_engine = "piper"
+    return {
+        "status": "ok",
+        "tts": engine,
+        "tts_es": {
+            "engine": es_engine,
+            "voice": cfg.voice,
+            "speed": cfg.speed,
+            "piper_model": cfg.piper_model,
+            "call_mode": cfg.call_mode,
+        },
+    }
+
+
 class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
-        engine = "kokoro" if _kokoro is not None else "piper"
-        self._send(200, {"status": "ok", "tts": engine})
+        self._send(200, _health_payload())
 
     def do_POST(self):
         url = urlparse(self.path)
@@ -199,6 +312,8 @@ class Handler(BaseHTTPRequestHandler):
 
 def _preload():
     _load_kokoro()
+    if load_spanish_voice_config().engine == "kokoro":
+        _load_kokoro_es()
     try:
         voice("en")
         voice("es")
