@@ -293,6 +293,18 @@ class Config:
     # wait for explicit "continue"/"resume" or bar Resume click; paused tasks expire after 10 min).
     resume_after_idle_s: float = 0.0
 
+    # Voice orchestrator (Echo local fork): routes spoken commands between the
+    # instant desktop loop, quick answers, background OpenCode subagents and
+    # ambient transcription. Model policy keeps all remote reasoning on
+    # DeepSeek V4.1 Flash 1214 (low/high/max) with free-only fallbacks.
+    orchestrator_enabled: bool = True
+    orchestrator_mode: str = "passive"  # passive (ambient-aware, default) | active | call
+    orchestrator_opencode_provider: str = "opencode"
+    orchestrator_opencode_model: str = "deepseek-v4.1-flash-free"
+    orchestrator_repos_file: str = ""  # "" = ~/.config/freefall/repos.json
+    orchestrator_worktree_root: str = ""  # "" = <parent of repo>/.echo-worktrees
+    orchestrator_call_mode: bool = False  # optional spoken Castilian replies
+
     # ChatGPT plan (provider "chatgpt:"): runs the user's own Codex CLI. Off
     # unless that provider is picked. "" = find a trusted `codex` in the usual
     # install folders, then absolute PATH folders; else an absolute path. Never
