@@ -13,9 +13,12 @@ import pytest
 
 from freefall.orchestrator.opencode_bridge import (
     CodeTaskRequest,
+    ModelResolution,
     OpenCodeBridge,
     OpenCodeEndpoint,
     OpenCodeError,
+    _classify_messages,
+    _message_text,
     discover_service,
     parse_messages_summary,
     parse_sse_events,
@@ -798,3 +801,730 @@ def test_subscribe_events_streams_sse_from_mock_transport():
     assert seen["accept"] == "text/event-stream"
     assert [event["type"] for event in events] == ["server.connected", "session.text.delta"]
     assert events[1]["data"]["delta"] == "Hi"
+
+
+# ---------------------------------------------------------------------------
+# Dev Rust service: server info, model catalog and endpoints fallback
+# ---------------------------------------------------------------------------
+
+
+def _model_catalog() -> dict:
+    return {
+        "data": [
+            {
+                "id": "deepseek-v4.1-flash-free",
+                "providerID": "opencode",
+                "name": "DeepSeek V4.1 Flash Free",
+                "variants": [{"id": "low"}, {"id": "high"}, {"id": "max"}],
+                "cost": [
+                    {
+                        "input": 0,
+                        "output": 0,
+                        "cache": {"read": 0, "write": 0},
+                    }
+                ],
+            },
+            {
+                "id": "crux-alpha-free",
+                "providerID": "opencode",
+                "variants": [
+                    {"id": "none"},
+                    {"id": "low"},
+                    {"id": "medium"},
+                    {"id": "high"},
+                    {"id": "xhigh"},
+                    {"id": "max"},
+                ],
+                "cost": [
+                    {
+                        "input": 0,
+                        "output": 0,
+                        "cache": {"read": 0, "write": 0},
+                    }
+                ],
+            },
+            {
+                "id": "deepseek-v4.1-flash",
+                "providerID": "opencode-go",
+                "variants": [],
+                "cost": [{"input": 1.0, "output": 2.0, "cache": {"read": 0.1, "write": 0.2}}],
+            },
+        ]
+    }
+
+
+def test_server_info_caches_and_refreshes_and_updates_endpoint_version():
+    calls = {"info": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/info":
+            calls["info"] += 1
+            return httpx.Response(
+                200,
+                json={
+                    "version": f"0.0.0-dev-{1639 + calls['info']}",
+                    "pid": 99,
+                    "capabilities": {"persistentPty": True},
+                },
+            )
+        return httpx.Response(404)
+
+    async def check():
+        bridge = OpenCodeBridge(ENDPOINT, transport=httpx.MockTransport(handler))
+        try:
+            first = await bridge.server_info()
+            second = await bridge.server_info()
+            refreshed = await bridge.server_info(refresh=True)
+            return first, second, refreshed, bridge.endpoint.version if bridge.endpoint else None
+        finally:
+            await bridge.aclose()
+
+    first, second, refreshed, endpoint_version = asyncio.run(check())
+    assert calls["info"] == 2
+    assert first == second
+    assert first["version"] == "0.0.0-dev-1640"
+    assert first["capabilities"] == {"persistentPty": True}
+    assert refreshed["version"] == "0.0.0-dev-1641"
+    assert endpoint_version == "0.0.0-dev-1641"
+
+
+def test_server_info_returns_empty_on_failure_without_breaking_health():
+    calls = {"info": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls["info"] += 1
+        if calls["info"] == 1:
+            return httpx.Response(
+                200,
+                json={"version": "0.0.0-dev-1640", "capabilities": {"persistentPty": True}},
+            )
+        return httpx.Response(503, json={"message": "down"})
+
+    async def check():
+        bridge = OpenCodeBridge(ENDPOINT, transport=httpx.MockTransport(handler))
+        try:
+            info = await bridge.server_info()
+            failed = await bridge.server_info(refresh=True)
+            cached = await bridge.server_info()
+            return info, failed, cached
+        finally:
+            await bridge.aclose()
+
+    info, failed, cached = asyncio.run(check())
+    assert info["version"] == "0.0.0-dev-1640"
+    assert failed == {}
+    assert cached["version"] == "0.0.0-dev-1640"
+
+
+def test_list_models_extracts_data_models_and_items():
+    payloads = [
+        _model_catalog(),
+        {"models": [{"id": "a", "providerID": "opencode"}]},
+        {"items": [{"id": "b", "providerID": "opencode"}]},
+        [{"id": "c", "providerID": "opencode"}],
+    ]
+    seen = {"index": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.method == "GET"
+        assert request.url.path == "/api/model"
+        payload = payloads[seen["index"]]
+        seen["index"] += 1
+        return httpx.Response(200, json=payload)
+
+    async def check():
+        bridge = OpenCodeBridge(ENDPOINT, transport=httpx.MockTransport(handler))
+        try:
+            results = []
+            for _ in payloads:
+                results.append(await bridge.list_models())
+            return results
+        finally:
+            await bridge.aclose()
+
+    results = asyncio.run(check())
+    assert [m["id"] for m in results[0]] == [
+        "deepseek-v4.1-flash-free",
+        "crux-alpha-free",
+        "deepseek-v4.1-flash",
+    ]
+    assert results[1] == [{"id": "a", "providerID": "opencode"}]
+    assert results[2] == [{"id": "b", "providerID": "opencode"}]
+    assert results[3] == [{"id": "c", "providerID": "opencode"}]
+
+
+def _run_resolve(
+    preferred,
+    *,
+    catalog=None,
+    fallback_ids=(),
+    allow_any_free=True,
+    status=200,
+):
+    calls = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request)
+        if request.url.path == "/api/model":
+            if status != 200:
+                return httpx.Response(status, json={"message": "boom"})
+            return httpx.Response(200, json=catalog if catalog is not None else _model_catalog())
+        return httpx.Response(404)
+
+    async def check():
+        bridge = OpenCodeBridge(ENDPOINT, transport=httpx.MockTransport(handler))
+        try:
+            return await bridge.resolve_model_ref(
+                preferred,
+                fallback_ids=fallback_ids,
+                allow_any_free=allow_any_free,
+            )
+        finally:
+            await bridge.aclose()
+
+    return asyncio.run(check()), calls
+
+
+def test_resolve_model_ref_exact_model_and_variant():
+    resolution, calls = _run_resolve(
+        {"providerID": "opencode", "id": "deepseek-v4.1-flash-free", "variant": "high"}
+    )
+    assert isinstance(resolution, ModelResolution)
+    assert resolution.available is True
+    assert resolution.fallback is False
+    assert resolution.provider_id == "opencode"
+    assert resolution.model_id == "deepseek-v4.1-flash-free"
+    assert resolution.model_name == "DeepSeek V4.1 Flash Free"
+    assert resolution.variant == "high"
+    assert resolution.reason == ""
+    assert resolution.model_ref == {
+        "providerID": "opencode",
+        "id": "deepseek-v4.1-flash-free",
+        "variant": "high",
+    }
+    assert [c.url.path for c in calls] == ["/api/model"]
+
+
+def test_resolve_model_ref_chooses_closest_variant_and_drops_missing_variants():
+    catalog = {
+        "data": [
+            {
+                "id": "model-a",
+                "providerID": "opencode",
+                "variants": [{"id": "minimal"}, {"id": "high"}],
+                "cost": [{"input": 0, "output": 0}],
+            },
+            {
+                "id": "model-b",
+                "providerID": "opencode",
+                "variants": [{"id": "low"}, {"id": "medium"}, {"id": "max"}],
+                "cost": [{"input": 0, "output": 0}],
+            },
+            {
+                "id": "model-novariants",
+                "providerID": "opencode",
+                "variants": [],
+                "cost": [{"input": 0, "output": 0}],
+            },
+        ]
+    }
+    low, _ = _run_resolve(
+        {"providerID": "opencode", "id": "model-a", "variant": "low"}, catalog=catalog
+    )
+    assert low.fallback is False
+    assert low.variant == "minimal"
+    assert low.model_ref["variant"] == "minimal"
+    assert "Variante" in low.reason
+
+    high, _ = _run_resolve(
+        {"providerID": "opencode", "id": "model-b", "variant": "high"}, catalog=catalog
+    )
+    assert high.variant == "medium"
+    assert high.model_ref["variant"] == "medium"
+
+    novar, _ = _run_resolve(
+        {"providerID": "opencode", "id": "model-novariants", "variant": "high"},
+        catalog=catalog,
+    )
+    assert novar.variant is None
+    assert "variant" not in novar.model_ref
+    assert novar.fallback is False
+    assert novar.reason
+
+
+def test_resolve_model_ref_model_missing_falls_back_to_free_fallback_ids():
+    catalog = {"data": [m for m in _model_catalog()["data"] if m["id"] != "deepseek-v4.1-flash-free"]}
+    resolution, _ = _run_resolve(
+        {"providerID": "opencode", "id": "deepseek-v4.1-flash-free", "variant": "low"},
+        catalog=catalog,
+        fallback_ids=(
+            "missing-model",
+            "opencode-go/deepseek-v4.1-flash",
+            "crux-alpha-free",
+        ),
+    )
+    assert resolution.available is True
+    assert resolution.fallback is True
+    assert resolution.provider_id == "opencode"
+    assert resolution.model_id == "crux-alpha-free"
+    assert resolution.variant == "low"
+    assert resolution.model_ref == {
+        "providerID": "opencode",
+        "id": "crux-alpha-free",
+        "variant": "low",
+    }
+    assert "crux-alpha-free" in resolution.reason
+
+    explicit, _ = _run_resolve(
+        {"providerID": "opencode", "id": "ghost-free", "variant": "max"},
+        catalog=catalog,
+        fallback_ids=("opencode/crux-alpha-free",),
+    )
+    assert explicit.model_id == "crux-alpha-free"
+    assert explicit.variant == "max"
+    assert explicit.fallback is True
+
+
+def test_resolve_model_ref_dynamic_fallback_prefers_deepseek_then_catalog_order():
+    catalog = {
+        "data": [
+            {
+                "id": "crux-alpha-free",
+                "providerID": "opencode",
+                "variants": [],
+                "cost": [{"input": 0, "output": 0}],
+            },
+            {
+                "id": "zeta-free",
+                "providerID": "opencode",
+                "cost": [{"input": 0, "output": 0}],
+            },
+            {
+                "id": "deepseek-v9-free",
+                "providerID": "opencode",
+                "variants": [{"id": "high"}],
+                "cost": [{"input": 0, "output": 0}],
+            },
+            {
+                "id": "paid-model",
+                "providerID": "opencode-go",
+                "cost": [{"input": 5, "output": 5}],
+            },
+        ]
+    }
+    resolution, _ = _run_resolve(
+        {"providerID": "opencode", "id": "deepseek-v4.1-flash-free", "variant": "high"},
+        catalog=catalog,
+    )
+    assert resolution.available is True
+    assert resolution.fallback is True
+    assert resolution.model_id == "deepseek-v9-free"
+    assert resolution.variant == "high"
+    assert "deepseek-v9-free" in resolution.reason
+
+    without_deepseek = {"data": [m for m in catalog["data"] if "deepseek" not in m["id"]]}
+    crux, _ = _run_resolve(
+        {"providerID": "opencode", "id": "deepseek-v4.1-flash-free", "variant": "low"},
+        catalog=without_deepseek,
+    )
+    assert crux.fallback is True
+    assert crux.model_id == "crux-alpha-free"
+
+
+def test_resolve_model_ref_never_selects_opencode_go_or_paid_models():
+    catalog = {
+        "data": [
+            {
+                "id": "deepseek-v4.1-flash",
+                "providerID": "opencode-go",
+                "variants": [],
+                "cost": [{"input": 0, "output": 0}],
+            },
+            {
+                "id": "free-looking-but-paid",
+                "providerID": "opencode",
+                "variants": [{"id": "high"}],
+                "cost": [{"input": 1, "output": 0}],
+            },
+            {
+                "id": "crux-free-paid",
+                "providerID": "opencode",
+                "cost": [{"input": 0.0001, "output": 0}],
+            },
+        ]
+    }
+    with pytest.raises(OpenCodeError) as excinfo:
+        _run_resolve(
+            {"providerID": "opencode-go", "id": "deepseek-v4.1-flash", "variant": "high"},
+            catalog=catalog,
+            fallback_ids=("deepseek-v4.1-flash", "crux-free-paid", "free-looking-but-paid"),
+        )
+    assert "Ningún modelo gratuito permitido disponible en OpenCode" in str(excinfo.value)
+
+    with pytest.raises(OpenCodeError):
+        _run_resolve(
+            {"providerID": "opencode", "id": "free-looking-but-paid", "variant": "high"},
+            catalog=catalog,
+        )
+
+    with pytest.raises(OpenCodeError):
+        _run_resolve(
+            {"providerID": "opencode", "id": "ghost-free"},
+            catalog=_model_catalog(),
+            allow_any_free=False,
+        )
+
+
+@pytest.mark.parametrize(
+    "status,catalog",
+    [
+        (200, {"data": []}),
+        (200, {}),
+        (500, {"message": "boom"}),
+    ],
+)
+def test_resolve_model_ref_unavailable_catalog_returns_unavailable(status, catalog):
+    preferred = {"providerID": "opencode", "id": "deepseek-v4.1-flash-free", "variant": "high"}
+    resolution, _ = _run_resolve(preferred, catalog=catalog, status=status)
+    assert resolution.available is False
+    assert resolution.fallback is False
+    assert resolution.reason == "models endpoint unavailable"
+    assert resolution.model_ref == preferred
+
+
+def test_delete_session_handles_success_not_found_and_network_errors():
+    calls = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append((request.method, request.url.path))
+        if request.url.path == "/api/session/ses_ok":
+            return httpx.Response(204)
+        if request.url.path == "/api/session/ses_missing":
+            return httpx.Response(404, json={"message": "not found"})
+        if request.url.path == "/api/session/ses_err":
+            return httpx.Response(500, json={"message": "boom"})
+        return httpx.Response(200)
+
+    def network_handler(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("connection refused")
+
+    async def check():
+        bridge = OpenCodeBridge(ENDPOINT, transport=httpx.MockTransport(handler))
+        try:
+            ok = await bridge.delete_session("ses_ok")
+            missing = await bridge.delete_session("ses_missing")
+            err = await bridge.delete_session("ses_err")
+        finally:
+            await bridge.aclose()
+        broken = OpenCodeBridge(ENDPOINT, transport=httpx.MockTransport(network_handler))
+        try:
+            offline = await broken.delete_session("ses_x")
+        finally:
+            await broken.aclose()
+        return ok, missing, err, offline
+
+    ok, missing, err, offline = asyncio.run(check())
+    assert ok is True
+    assert missing is True
+    assert err is False
+    assert offline is False
+    assert calls == [
+        ("DELETE", "/api/session/ses_ok"),
+        ("DELETE", "/api/session/ses_missing"),
+        ("DELETE", "/api/session/ses_err"),
+    ]
+
+
+@pytest.mark.parametrize("first_status", [404, 405])
+def test_wait_session_falls_back_to_non_experimental_endpoint(first_status):
+    calls = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append((request.method, request.url.path, request.content))
+        if request.url.path == "/api/experimental/session/ses_1/wait":
+            return httpx.Response(first_status, json={"message": "missing"})
+        if request.url.path == "/api/session/ses_1/wait":
+            return httpx.Response(204)
+        return httpx.Response(404)
+
+    async def check():
+        bridge = OpenCodeBridge(ENDPOINT, transport=httpx.MockTransport(handler))
+        try:
+            return await bridge.wait_session("ses_1", timeout=1)
+        finally:
+            await bridge.aclose()
+
+    assert asyncio.run(check()) is True
+    assert [call[1] for call in calls] == [
+        "/api/experimental/session/ses_1/wait",
+        "/api/session/ses_1/wait",
+    ]
+    assert all(call[0] == "POST" and call[2] == b"{}" for call in calls)
+
+
+def test_wait_session_returns_false_when_both_endpoints_fail():
+    calls = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request.url.path)
+        return httpx.Response(404)
+
+    async def check():
+        bridge = OpenCodeBridge(ENDPOINT, transport=httpx.MockTransport(handler))
+        try:
+            return await bridge.wait_session("ses_1", timeout=1)
+        finally:
+            await bridge.aclose()
+
+    assert asyncio.run(check()) is False
+    assert calls == [
+        "/api/experimental/session/ses_1/wait",
+        "/api/session/ses_1/wait",
+    ]
+
+
+@pytest.mark.parametrize("first_status", [404, 405])
+def test_get_messages_falls_back_to_plural_endpoint_keeping_params(first_status):
+    calls = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request)
+        if request.url.path == "/api/session/ses_1/message":
+            return httpx.Response(first_status, json={"message": "missing"})
+        if request.url.path == "/api/session/ses_1/messages":
+            return httpx.Response(
+                200,
+                json={
+                    "data": [
+                        {
+                            "type": "assistant",
+                            "content": [{"type": "text", "text": "hola"}],
+                            "finish": "stop",
+                        }
+                    ]
+                },
+            )
+        return httpx.Response(404)
+
+    async def check():
+        bridge = OpenCodeBridge(ENDPOINT, transport=httpx.MockTransport(handler))
+        try:
+            return await bridge.get_messages("ses_1")
+        finally:
+            await bridge.aclose()
+
+    messages = asyncio.run(check())
+    assert messages[0]["type"] == "assistant"
+    assert [call.url.path for call in calls] == [
+        "/api/session/ses_1/message",
+        "/api/session/ses_1/messages",
+    ]
+    for call in calls:
+        assert call.url.params["limit"] == "200"
+        assert call.url.params["order"] == "asc"
+
+
+# ---------------------------------------------------------------------------
+# Dev Rust messages: reasoning + text + synthetic
+# ---------------------------------------------------------------------------
+
+
+def test_message_text_reads_text_parts_and_direct_text_ignoring_reasoning_and_tools():
+    assert (
+        _message_text(
+            {
+                "type": "assistant",
+                "content": [
+                    {"type": "reasoning", "text": "no"},
+                    {"type": "tool-call", "text": "tampoco"},
+                    {"type": "text", "text": "sí"},
+                ],
+            }
+        )
+        == "sí"
+    )
+    assert _message_text({"type": "synthetic", "text": "directo"}) == "directo"
+    assert (
+        _message_text(
+            {
+                "type": "assistant",
+                "content": [{"type": "reasoning", "text": "x"}],
+                "text": "directo2",
+            }
+        )
+        == "directo2"
+    )
+
+
+def test_parse_messages_summary_dev_1640_ignores_reasoning_and_synthetic():
+    messages = [
+        {"type": "synthetic", "text": "Prompt interno https://internal.example/preview"},
+        {
+            "type": "assistant",
+            "content": [
+                {"type": "reasoning", "text": "Pensando en https://reasoning.example/x"},
+                {
+                    "type": "text",
+                    "text": (
+                        "Hecho.\nPreview: http://localhost:5173/app\n"
+                        "PR: https://github.com/acme/demo/pull/42."
+                    ),
+                },
+            ],
+            "finish": "stop",
+        },
+        {
+            "type": "synthetic",
+            "text": (
+                "Resumen interno con https://internal.example/secret y "
+                "https://github.com/acme/demo/pull/99"
+            ),
+        },
+    ]
+    last, summary, preview, pr = parse_messages_summary(messages)
+    assert last.startswith("Hecho.")
+    assert "internal.example" not in last
+    assert "reasoning.example" not in last
+    assert summary == last
+    assert "internal.example" not in summary
+    assert preview == "http://localhost:5173/app"
+    assert pr == "https://github.com/acme/demo/pull/42"
+
+
+def test_parse_messages_summary_prefers_last_assistant_over_later_user_and_synthetic():
+    messages = [
+        {"type": "assistant", "content": [{"type": "text", "text": "Respuesta final"}]},
+        {"type": "user", "content": [{"type": "text", "text": "Prompt tardío"}]},
+        {"type": "synthetic", "text": "interno"},
+        {"role": "user", "content": "otro user"},
+    ]
+    last, summary, preview, pr = parse_messages_summary(messages)
+    assert last == "Respuesta final"
+    assert summary == "Respuesta final"
+    assert preview is None and pr is None
+
+
+def test_classify_messages_dev_1640_shapes_and_synthetic_handling():
+    assert _classify_messages(
+        [
+            {
+                "type": "assistant",
+                "content": [
+                    {"type": "reasoning", "text": "r"},
+                    {"type": "text", "text": "ok"},
+                ],
+                "finish": "stop",
+            },
+            {"type": "synthetic", "text": "prompt interno"},
+        ]
+    ) == ("completed", "")
+
+    assert _classify_messages(
+        [
+            {
+                "type": "assistant",
+                "content": [{"type": "text", "text": "ok"}],
+                "finish": "length",
+            }
+        ]
+    ) == ("completed", "")
+
+    status, error = _classify_messages(
+        [
+            {
+                "type": "assistant",
+                "content": [{"type": "text", "text": "parcial"}],
+                "finish": "error",
+            }
+        ]
+    )
+    assert status == "failed"
+    assert "parcial" in error
+
+    assert _classify_messages(
+        [
+            {
+                "type": "assistant",
+                "content": [{"type": "text", "text": "usando herramienta"}],
+                "finish": "tool-calls",
+            }
+        ]
+    ) == ("running", "")
+
+    assert _classify_messages(
+        [
+            {
+                "type": "assistant",
+                "content": [{"type": "text", "text": "paso 1"}],
+                "finish": "tool-calls",
+            },
+            {
+                "type": "assistant",
+                "content": [{"type": "text", "text": "listo"}],
+                "finish": "stop",
+            },
+            {"type": "synthetic", "text": "interno"},
+        ]
+    ) == ("completed", "")
+
+    # A synthetic message is never treated as an assistant message.
+    assert _classify_messages([{"type": "synthetic", "text": "interno"}]) == ("running", "")
+    assert _classify_messages(
+        [{"type": "synthetic", "text": "interno"}], assume_done=True
+    ) == ("completed", "")
+
+
+def test_wait_task_dev_1640_ignores_trailing_synthetic_prompt(tmp_path):
+    repo = make_repo(tmp_path)
+    messages = [
+        {
+            "type": "assistant",
+            "content": [
+                {"type": "reasoning", "text": "pensando"},
+                {
+                    "type": "text",
+                    "text": (
+                        "Hecho.\nPreview: http://localhost:5173/app\n"
+                        "PR: https://github.com/acme/demo/pull/42"
+                    ),
+                },
+            ],
+            "finish": "stop",
+        },
+        {
+            "type": "synthetic",
+            "text": "Prompt interno con https://internal.example/secret y https://github.com/acme/demo/pull/99",
+        },
+    ]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if request.method == "POST" and path == "/api/session":
+            return httpx.Response(200, json={"data": {"id": "ses_dev"}})
+        if request.method == "POST" and path == "/api/session/ses_dev/prompt":
+            return httpx.Response(200, json={})
+        if request.method == "POST" and path == "/api/experimental/session/ses_dev/wait":
+            return httpx.Response(204)
+        if request.method == "GET" and path == "/api/session/ses_dev/message":
+            return httpx.Response(200, json={"data": messages})
+        return httpx.Response(404)
+
+    async def check():
+        bridge = OpenCodeBridge(ENDPOINT, transport=httpx.MockTransport(handler))
+        try:
+            task = await bridge.start_task(
+                CodeTaskRequest(prompt="Haz algo", repo_path=str(repo))
+            )
+            return await bridge.wait_task(task, timeout=1.0, poll_interval=0.05)
+        finally:
+            await bridge.aclose()
+
+    done = asyncio.run(check())
+    assert done.status == "completed"
+    assert done.error == ""
+    assert done.last_message.startswith("Hecho.")
+    assert "synthetic" not in done.last_message
+    assert "internal.example" not in done.last_message
+    assert done.summary == done.last_message
+    assert done.preview_url == "http://localhost:5173/app"
+    assert done.pr_url == "https://github.com/acme/demo/pull/42"

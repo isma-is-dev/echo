@@ -66,6 +66,20 @@ class OpenCodeEndpoint:
         return self.base_url
 
 
+@dataclass(frozen=True)
+class ModelResolution:
+    """Result of resolving a preferred model against the live OpenCode catalog."""
+
+    model_ref: dict[str, Any]
+    model_name: str = ""
+    model_id: str = ""
+    provider_id: str = ""
+    variant: str | None = None
+    fallback: bool = False
+    reason: str = ""
+    available: bool = True
+
+
 _DEFAULT_SERVICE_REL = Path(".local") / "state" / "opencode" / "service.json"
 
 
@@ -375,7 +389,21 @@ def _message_info(msg: dict[str, Any]) -> dict[str, Any]:
     return info if isinstance(info, dict) else {}
 
 
+def _is_synthetic_message(msg: dict[str, Any]) -> bool:
+    if not isinstance(msg, dict):
+        return False
+    info = _message_info(msg)
+    for source in (info, msg):
+        for key in ("role", "type"):
+            value = source.get(key)
+            if isinstance(value, str) and value.strip().lower() == "synthetic":
+                return True
+    return False
+
+
 def _message_role(msg: dict[str, Any]) -> str:
+    if _is_synthetic_message(msg):
+        return "synthetic"
     info = _message_info(msg)
     for source in (info, msg):
         for key in ("role", "type"):
@@ -457,24 +485,31 @@ def parse_messages_summary(
 
     Supports both V2 shapes (`{"info": {"role": ...}, "parts": [...]}` /
     `{"type": "assistant", "content": [...]}`) and simple
-    `{"role": "assistant", "content": "..."}` dictionaries.
+    `{"role": "assistant", "content": "..."}` dictionaries.  Internal
+    `synthetic` prompts are ignored for last_message, summary and URLs.
     """
 
-    last_message = ""
+    last_assistant = ""
+    last_non_synthetic = ""
     assistant_texts: list[str] = []
     all_texts: list[str] = []
 
     for msg in messages or []:
         if not isinstance(msg, dict):
             continue
+        if _is_synthetic_message(msg):
+            continue
+        role = _message_role(msg)
         text = _message_text(msg)
         if not text:
             continue
         all_texts.append(text)
-        last_message = text
-        if _message_role(msg) == "assistant":
+        last_non_synthetic = text
+        if role == "assistant":
             assistant_texts.append(text)
+            last_assistant = text
 
+    last_message = last_assistant or last_non_synthetic
     summary_source = assistant_texts[-1] if assistant_texts else last_message
     summary = _truncate_summary(summary_source)
 
@@ -483,7 +518,7 @@ def parse_messages_summary(
     for text in scan_texts:
         for match in _URL_RE.finditer(text):
             url = _clean_url(match.group(0))
-            if url:
+            if url and url not in urls:
                 urls.append(url)
 
     pr_url: str | None = None
@@ -546,8 +581,16 @@ def _classify_messages(
 ) -> tuple[str, str]:
     """Return `(status, error)` where status is terminal or `"running"`."""
 
-    assistant = [m for m in (messages or []) if isinstance(m, dict) and _message_role(m) == "assistant"]
-    candidates = [m for m in (messages or []) if isinstance(m, dict)] if not assistant else assistant
+    all_messages = [m for m in (messages or []) if isinstance(m, dict)]
+    assistant = [
+        m
+        for m in all_messages
+        if not _is_synthetic_message(m) and _message_role(m) == "assistant"
+    ]
+    if assistant:
+        candidates = assistant
+    else:
+        candidates = [m for m in all_messages if not _is_synthetic_message(m)]
     if not candidates:
         return ("completed" if assume_done else "running", "")
 
@@ -581,6 +624,8 @@ def _classify_messages(
                     return "failed", _message_text(last) or f"La tarea falló (finish: {lowered})"
                 if lowered in _INTERRUPTED_STATUS:
                     return "interrupted", ""
+                if lowered in {"tool-calls", "tool_calls", "tool-call", "tool_call"}:
+                    return "running", ""
                 if lowered in {"stop", "end_turn", "end-turn", "length", "completed", "complete"}:
                     return "completed", ""
 
@@ -732,6 +777,134 @@ def _dedupe_strings(values: Iterable[Any]) -> list[str]:
 
 
 # ---------------------------------------------------------------------------
+# Model catalog helpers
+# ---------------------------------------------------------------------------
+
+_VARIANT_PREFERENCES: dict[str, tuple[str, ...]] = {
+    "low": ("low", "minimal", "none", "medium", "high", "xhigh", "max"),
+    "high": ("high", "medium", "low", "xhigh", "max", "minimal", "none"),
+    "max": ("max", "xhigh", "high", "medium", "low", "minimal", "none"),
+}
+
+
+def _model_provider(model: dict[str, Any], default: str = "") -> str:
+    if isinstance(model, dict):
+        for key in ("providerID", "provider"):
+            value = model.get(key)
+            if isinstance(value, str) and value.strip():
+                return value.strip()
+    return str(default or "").strip()
+
+
+def _model_id(model: dict[str, Any]) -> str:
+    if isinstance(model, dict):
+        for key in ("id", "modelID"):
+            value = model.get(key)
+            if isinstance(value, str) and value.strip():
+                return value.strip()
+    return ""
+
+
+def _iter_model_costs(model: dict[str, Any]) -> list[dict[str, Any]]:
+    raw = model.get("cost") if isinstance(model, dict) else None
+    if isinstance(raw, dict):
+        return [raw]
+    if isinstance(raw, list):
+        return [entry for entry in raw if isinstance(entry, dict)]
+    return []
+
+
+def _cost_is_positive(value: Any) -> bool:
+    try:
+        return float(value) > 0
+    except (TypeError, ValueError):
+        return False
+
+
+def _model_has_positive_cost(model: dict[str, Any]) -> bool:
+    for entry in _iter_model_costs(model):
+        for key in ("input", "output"):
+            if _cost_is_positive(entry.get(key)):
+                return True
+        cache = entry.get("cache")
+        if isinstance(cache, dict):
+            for key in ("read", "write"):
+                if _cost_is_positive(cache.get(key)):
+                    return True
+    return False
+
+
+def _model_costs_are_zero(model: dict[str, Any]) -> bool:
+    entries = _iter_model_costs(model)
+    if not entries:
+        return False
+    return not _model_has_positive_cost(model)
+
+
+def _is_allowed_model(model: Any, *, provider: str | None = None) -> bool:
+    """True when the model is not ``opencode-go`` and has no positive cost."""
+
+    if not isinstance(model, dict):
+        return False
+    prov = _model_provider(model, provider or "").lower()
+    if prov == "opencode-go":
+        return False
+    if _model_has_positive_cost(model):
+        return False
+    return True
+
+
+def _is_free_model(model: Any, *, provider: str | None = None) -> bool:
+    """Detect free models: non-``opencode-go`` with zero cost or a ``free`` id."""
+
+    if not _is_allowed_model(model, provider=provider):
+        return False
+    assert isinstance(model, dict)
+    if _model_costs_are_zero(model):
+        return True
+    model_id = _model_id(model).lower()
+    return model_id.endswith("-free") or "free" in model_id
+
+
+def _model_variant_ids(model: dict[str, Any]) -> list[str]:
+    raw = model.get("variants") if isinstance(model, dict) else None
+    if isinstance(raw, list):
+        items = raw
+    elif isinstance(raw, dict):
+        items = list(raw.keys())
+    else:
+        items = []
+    result: list[str] = []
+    for item in items:
+        if isinstance(item, dict):
+            value = item.get("id") or item.get("name")
+        else:
+            value = item
+        if isinstance(value, str) and value.strip():
+            result.append(value.strip())
+    return result
+
+
+def _choose_variant(model: dict[str, Any], requested: str | None) -> str | None:
+    available = _model_variant_ids(model)
+    if not available:
+        return None
+    if not requested:
+        return None
+    if requested in available:
+        return requested
+    lower_map = {variant.lower(): variant for variant in available}
+    lowered = requested.lower()
+    if lowered in lower_map:
+        return lower_map[lowered]
+    order = _VARIANT_PREFERENCES.get(lowered, _VARIANT_PREFERENCES["high"])
+    for candidate in order:
+        if candidate in lower_map:
+            return lower_map[candidate]
+    return available[0]
+
+
+# ---------------------------------------------------------------------------
 # Bridge
 # ---------------------------------------------------------------------------
 
@@ -764,6 +937,7 @@ class OpenCodeBridge:
         self.timeout = float(timeout)
         self._transport = transport
         self._client: httpx.AsyncClient | None = None
+        self._server_info: dict[str, Any] = {}
         if resolved is not None:
             self._client = self._make_client(resolved)
 
@@ -865,10 +1039,70 @@ class OpenCodeBridge:
         response = await self._request("GET", "/api/info")
         payload = self._parse_response_json(response)
         if isinstance(payload, dict):
-            return payload
-        if payload is None:
+            info = payload
+        elif payload is None:
+            info = {}
+        else:
+            info = {"data": payload}
+        if info:
+            self._server_info = dict(info)
+            version = info.get("version")
+            if isinstance(version, str) and version.strip() and self.endpoint is not None:
+                try:
+                    self.endpoint.version = version.strip()
+                except Exception:
+                    pass
+        return info
+
+    async def server_info(self, *, refresh: bool = False) -> dict[str, Any]:
+        """Return cached `GET /api/info` metadata; failures yield `{}`."""
+
+        if not refresh and self._server_info:
+            return dict(self._server_info)
+        try:
+            response = await self._request("GET", "/api/info")
+            payload = self._parse_response_json(response)
+        except OpenCodeError:
             return {}
-        return {"data": payload}
+        if isinstance(payload, dict):
+            info = dict(payload)
+        elif payload is None:
+            info = {}
+        else:
+            info = {"data": payload}
+        if info:
+            self._server_info = dict(info)
+            version = info.get("version")
+            if isinstance(version, str) and version.strip() and self.endpoint is not None:
+                try:
+                    self.endpoint.version = version.strip()
+                except Exception:
+                    pass
+        return dict(info)
+
+    async def list_models(self) -> list[dict[str, Any]]:
+        """Return the model catalog from `GET /api/model`."""
+
+        response = await self._request("GET", "/api/model")
+        payload = self._parse_response_json(response)
+        return self._extract_models(payload)
+
+    @staticmethod
+    def _extract_models(payload: Any) -> list[dict[str, Any]]:
+        if isinstance(payload, list):
+            return [item for item in payload if isinstance(item, dict)]
+        if isinstance(payload, dict):
+            for key in ("data", "models", "items"):
+                value = payload.get(key)
+                if isinstance(value, list):
+                    return [item for item in value if isinstance(item, dict)]
+            for key in ("data", "models", "items"):
+                value = payload.get(key)
+                if isinstance(value, dict):
+                    nested = OpenCodeBridge._extract_models(value)
+                    if nested:
+                        return nested
+        return []
 
     @staticmethod
     def _normalize_model_ref(ref: dict[str, Any] | None) -> dict[str, Any] | None:
@@ -884,6 +1118,189 @@ class OpenCodeBridge:
         if "variant" in model and model.get("variant") is None:
             model.pop("variant")
         return model
+
+    @staticmethod
+    def _build_model_resolution(
+        model: dict[str, Any],
+        requested_variant: str | None,
+        *,
+        fallback: bool,
+        reason: str = "",
+    ) -> ModelResolution:
+        provider_id = _model_provider(model)
+        model_id = _model_id(model)
+        variant = _choose_variant(model, requested_variant)
+        notes: list[str] = []
+        if reason:
+            notes.append(reason)
+        if requested_variant:
+            if variant is None:
+                notes.append(
+                    f"El modelo {model_id} no tiene variantes; se omite la variante '{requested_variant}'."
+                )
+            elif variant != requested_variant:
+                notes.append(
+                    f"Variante '{requested_variant}' no disponible en {model_id}; se usa '{variant}'."
+                )
+        ref: dict[str, Any] = {"providerID": provider_id, "id": model_id}
+        if variant:
+            ref["variant"] = variant
+        name = model.get("name")
+        return ModelResolution(
+            model_ref=ref,
+            model_name=str(name).strip() if isinstance(name, str) and name.strip() else model_id,
+            model_id=model_id,
+            provider_id=provider_id,
+            variant=variant,
+            fallback=fallback,
+            reason=" ".join(notes).strip(),
+            available=True,
+        )
+
+    async def resolve_model_ref(
+        self,
+        preferred: dict[str, Any],
+        *,
+        fallback_ids: Sequence[str] = (),
+        allow_any_free: bool = True,
+    ) -> ModelResolution:
+        """Resolve *preferred* against the live OpenCode model catalog.
+
+        Only free models are ever accepted: never ``opencode-go/*`` and never
+        models with positive cost.  If the catalog cannot be read, the
+        preferred ref is returned with ``available=False`` for the caller to
+        use as-is.
+        """
+
+        pref = self._normalize_model_ref(preferred) or {}
+        preferred_provider = str(pref.get("providerID") or "opencode").strip() or "opencode"
+        preferred_id = str(pref.get("id") or "").strip()
+        raw_variant = pref.get("variant")
+        preferred_variant = (
+            str(raw_variant).strip()
+            if raw_variant is not None and str(raw_variant).strip()
+            else None
+        )
+
+        try:
+            models = await self.list_models()
+        except OpenCodeError:
+            models = []
+        if not models:
+            return ModelResolution(
+                model_ref=dict(pref),
+                model_id=preferred_id,
+                provider_id=preferred_provider,
+                variant=preferred_variant,
+                fallback=False,
+                reason="models endpoint unavailable",
+                available=False,
+            )
+
+        preferred_label = f"{preferred_provider}/{preferred_id}"
+        exact: dict[str, Any] | None = None
+        for model in models:
+            if (
+                _model_provider(model).lower() == preferred_provider.lower()
+                and _model_id(model) == preferred_id
+            ):
+                exact = model
+                break
+        if exact is not None and _is_allowed_model(exact):
+            return self._build_model_resolution(
+                exact,
+                preferred_variant,
+                fallback=False,
+            )
+
+        if exact is not None:
+            preferred_reason = (
+                f"El modelo preferido {preferred_label} no está permitido "
+                "(opencode-go o de pago)."
+            )
+        else:
+            preferred_reason = f"El modelo preferido {preferred_label} no está disponible."
+
+        if isinstance(fallback_ids, str):
+            fallback_ids = (fallback_ids,)
+
+        for candidate in fallback_ids or ():
+            raw = str(candidate).strip()
+            if not raw:
+                continue
+            if "/" in raw:
+                prov_part, _, id_part = raw.partition("/")
+                candidate_provider = prov_part.strip() or preferred_provider
+                candidate_id = id_part.strip()
+            else:
+                candidate_provider = preferred_provider
+                candidate_id = raw
+            if not candidate_id:
+                continue
+            match: dict[str, Any] | None = None
+            for model in models:
+                if (
+                    _model_provider(model).lower() == candidate_provider.lower()
+                    and _model_id(model) == candidate_id
+                ):
+                    match = model
+                    break
+            if match is None:
+                continue
+            if not _is_free_model(match, provider=candidate_provider):
+                continue
+            return self._build_model_resolution(
+                match,
+                preferred_variant,
+                fallback=True,
+                reason=(
+                    f"{preferred_reason} Se usa el fallback "
+                    f"{candidate_provider}/{candidate_id}."
+                ),
+            )
+
+        if allow_any_free:
+            free_models = [
+                model
+                for model in models
+                if _model_provider(model).lower() == "opencode"
+                and _is_free_model(model)
+            ]
+            if free_models:
+                deepseek = [
+                    model
+                    for model in free_models
+                    if "deepseek" in _model_id(model).lower()
+                ]
+                chosen = deepseek[0] if deepseek else free_models[0]
+                chosen_provider = _model_provider(chosen) or "opencode"
+                chosen_id = _model_id(chosen)
+                return self._build_model_resolution(
+                    chosen,
+                    preferred_variant,
+                    fallback=True,
+                    reason=(
+                        f"{preferred_reason} Se usa el modelo gratuito "
+                        f"{chosen_provider}/{chosen_id}."
+                    ),
+                )
+
+        raise OpenCodeError(
+            "Ningún modelo gratuito permitido disponible en OpenCode "
+            f"(preferido: {preferred_provider}/{preferred_id})."
+        )
+
+    async def delete_session(self, session_id: str) -> bool:
+        """Delete a session (True on 2xx/404, False on network/other errors)."""
+
+        if not session_id:
+            return False
+        path = f"/api/session/{quote(str(session_id), safe='')}"
+        try:
+            response = await self._request("DELETE", path)
+        except OpenCodeError as exc:
+            return exc.status == 404
+        return 200 <= response.status_code < 300 or response.status_code == 404
 
     async def create_session(
         self,
@@ -984,10 +1401,18 @@ class OpenCodeBridge:
         return {"data": payload}
 
     async def get_messages(self, session_id: str) -> list[dict[str, Any]]:
-        path = f"/api/session/{quote(str(session_id), safe='')}/message"
-        response = await self._request(
-            "GET", path, params={"limit": 200, "order": "asc"}
-        )
+        sid = quote(str(session_id), safe='')
+        params = {"limit": 200, "order": "asc"}
+        try:
+            response = await self._request(
+                "GET", f"/api/session/{sid}/message", params=params
+            )
+        except OpenCodeError as exc:
+            if exc.status not in (404, 405):
+                raise
+            response = await self._request(
+                "GET", f"/api/session/{sid}/messages", params=params
+            )
         payload = self._parse_response_json(response)
         return self._extract_messages(payload)
 
@@ -1044,15 +1469,23 @@ class OpenCodeBridge:
         """
 
         self._ensure_client()
-        path = f"/api/experimental/session/{quote(str(session_id), safe='')}/wait"
+        sid = quote(str(session_id), safe='')
         request_timeout = timeout if timeout is not None else self.timeout
         if request_timeout is not None and request_timeout <= 0:
             return False
-        try:
-            await self._request("POST", path, json_body={}, timeout=request_timeout)
-            return True
-        except OpenCodeError:
-            return False
+        paths = (
+            f"/api/experimental/session/{sid}/wait",
+            f"/api/session/{sid}/wait",
+        )
+        for index, path in enumerate(paths):
+            try:
+                await self._request("POST", path, json_body={}, timeout=request_timeout)
+                return True
+            except OpenCodeError as exc:
+                if index == 0 and exc.status in (404, 405):
+                    continue
+                return False
+        return False
 
     async def subscribe_events(self) -> AsyncGenerator[dict[str, Any], None]:
         """Yield decoded JSON events from `GET /api/event` (SSE)."""
@@ -1696,6 +2129,7 @@ def _derive_title(prompt: str) -> str:
 __all__ = [
     "CodeTask",
     "CodeTaskRequest",
+    "ModelResolution",
     "OpenCodeBridge",
     "OpenCodeEndpoint",
     "OpenCodeError",

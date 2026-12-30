@@ -7353,12 +7353,26 @@ class LiveAgent:
             labels = []
             for j in active:
                 label = f"{j['id']} ({j.get('repo_name') or 'repo'}{', ' + j['branch'] if j.get('branch') else ''})"
+                progress = str(j.get("progress") or "").strip()
+                if progress:
+                    label += f" — {progress[:120]}"
                 labels.append(label)
             return {
                 "ok": True,
                 "summary": "En marcha: " + "; ".join(labels),
                 "active_count": len(active),
-                "jobs": [{"id": j["id"], "status": j["status"], "repo": j.get("repo_name"), "branch": j.get("branch"), "session_id": j.get("session_id")} for j in active],
+                "jobs": [
+                    {
+                        "id": j["id"],
+                        "status": j["status"],
+                        "repo": j.get("repo_name"),
+                        "branch": j.get("branch"),
+                        "session_id": j.get("session_id"),
+                        "progress": j.get("progress") or "",
+                        "model_ref": j.get("model_ref") or {},
+                    }
+                    for j in active
+                ],
             }
         if op in ("stop", "cancel"):
             if not active:
@@ -7383,6 +7397,13 @@ class LiveAgent:
             return {"ok": True, "summary": "Detenida(s): " + ", ".join(stopped) + ".", "active_count": len(remaining)}
         if op not in ("start", "delegate", "run"):
             return {"ok": False, "error": f"unknown code op {op!r}", "active_count": len(active)}
+        if extra.get("needs_confirmation") is True:
+            return {
+                "ok": False,
+                "needs_confirmation": True,
+                "summary": "Esta tarea necesita confirmación explícita del usuario antes de lanzarse.",
+                "active_count": len(active),
+            }
         if not str(instruction or "").strip():
             return {"ok": False, "error": "missing instruction", "active_count": len(active)}
         service = self._orchestrator()
@@ -7416,6 +7437,8 @@ class LiveAgent:
             "session_id": "",
             "worktree": "",
             "summary": "",
+            "progress": "",
+            "model_ref": {},
             "preview_url": None,
             "pr_url": None,
             "error": "",
@@ -7451,6 +7474,14 @@ class LiveAgent:
         try:
             job["status"] = "running"
             job["updated_at"] = time.time()
+            model_ref = None
+            resolver = getattr(service, "resolve_opencode_model_ref", None)
+            if callable(resolver):
+                try:
+                    model_ref = await resolver(tier)
+                except Exception:
+                    model_ref = None
+            job["model_ref"] = dict(model_ref or {})
             request = service.build_request(
                 instruction=instruction,
                 repo=repo_cfg,
@@ -7458,6 +7489,7 @@ class LiveAgent:
                 tier=tier,
                 images=images,
                 title=title,
+                model_ref=model_ref,
             )
             task = await service.start_task(request)
             if job.get("status") == "interrupted":
@@ -7474,7 +7506,13 @@ class LiveAgent:
                 status="running",
                 updated_at=time.time(),
             )
-            task = await service.wait_task(task)
+            def _on_progress(progress_task) -> None:
+                progress = str(getattr(progress_task, "last_message", "") or getattr(progress_task, "summary", "") or "").strip()
+                if progress:
+                    job["progress"] = progress[:240]
+                    job["updated_at"] = time.time()
+
+            task = await service.wait_task(task, on_progress=_on_progress)
             if job.get("status") == "interrupted":
                 return
             job.update(

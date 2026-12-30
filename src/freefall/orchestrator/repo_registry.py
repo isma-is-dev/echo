@@ -16,6 +16,7 @@ import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 __all__ = [
     "RepoConfig",
@@ -274,12 +275,52 @@ class RepoRegistry:
                 match = self._match_path(str(value))
                 if match is not None:
                     return match
-        for key in ("window_title", "title", "url", "repo", "repo_name", "app"):
+        # LiveAgent.s/state uses front_* names while other callers use
+        # window_title/url/app; accept both so foreground-window detection works.
+        for key in (
+            "window_title",
+            "title",
+            "front_title",
+            "url",
+            "front_url",
+            "repo",
+            "repo_name",
+            "app",
+            "front_program",
+            "target_app",
+        ):
             value = context.get(key)
             if isinstance(value, str) and value.strip():
                 match = self.resolve(value)
                 if match is not None:
                     return match
+                match = self._match_url(value)
+                if match is not None:
+                    return match
+        return None
+
+    def _match_url(self, value: str) -> RepoConfig | None:
+        """Match a browser/localhost URL against a repo's configured preview URL/host."""
+        raw = (value or "").strip()
+        if "://" not in raw:
+            return None
+        try:
+            parsed = urlsplit(raw)
+        except ValueError:
+            return None
+        if not parsed.netloc:
+            return None
+        wanted = parsed.netloc.casefold()
+        for repo in self._repos.values():
+            preview = (repo.preview_url or "").strip()
+            if not preview:
+                continue
+            try:
+                target = urlsplit(preview if "://" in preview else "http://" + preview)
+            except ValueError:
+                continue
+            if target.netloc and target.netloc.casefold() == wanted:
+                return repo
         return None
 
     def _match_path(self, value: str) -> RepoConfig | None:

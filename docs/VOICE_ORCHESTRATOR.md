@@ -13,8 +13,10 @@ its own branch/worktree.
 | "¿Qué pone aquí?", "¿qué hora es?", "explícame este error" | `ANSWER` | Quick answer from Echo; spoken only in call mode/TTS. |
 | "Hazme cambios en este repo...", "crea una rama/PR", "arregla el bug", "despliega con Dokploy", "automatiza esto" | `SUBAGENT` | Echo confirms and launches a background OpenCode job in a new branch/worktree, with a screenshot and window/repo context. You can keep talking. |
 | "Transcribe esta conversación" ... "deja de transcribir" | `TRANSCRIPTION` | Echo records the live transcript locally and, on stop, launches a background OpenCode analysis (summary, decisions, action items, risks). |
-| "Modo pasivo" / "modo activo" / "modo llamada" | mode change | Passive ignores ambient chatter that is not addressed to Echo; active is the classic behaviour. |
-| "¿Cómo va la tarea?", "para el subagente" | `CONTROL` | Queries or interrupts background code jobs. |
+| "Modo pasivo" / "modo activo" | mode change | Passive (default in config) ignores ambient chatter that is not addressed to Echo; active is the classic behaviour. |
+| "Modo llamada" / "modo texto" | voice mode | Call mode enables spoken Castilian replies; text mode disables audio and keeps on-screen text only. |
+| "¿Cómo va la tarea?", "para el subagente" | `CONTROL` | Queries (including latest progress) or interrupts background code jobs. |
+| "sí" / "no" after a risky request | confirmation | Deploy, push, merge, delete and similar tasks wait for an explicit next-turn yes before launching OpenCode. |
 
 Ambient chatter in passive mode is ignored unless it starts with the assistant
 name ("Echo, ...", "oye Echo, ...") or is a short command/question.
@@ -118,10 +120,11 @@ Create `~/.config/freefall/repos.json` (or set `ECHO_REPOS_FILE` /
 
 A repo is resolved from (in order): explicit repo name in the sentence or
 `context.repo`, the active window/path/cwd if it is inside a git repo, the
-registry aliases, or the foreground window/url/title. If it is still ambiguous
-the voice command asks which repo to use instead of guessing. For
-conversation analysis without a repo mention, a single registered repo is
-used.
+registry aliases, or the foreground window/url/title (including
+`front_title`/`front_url` from Live state and a `preview_url` host/port match
+such as `http://localhost:4321`). If it is still ambiguous the voice command
+asks which repo to use instead of guessing. For conversation analysis without
+a repo mention, a single registered repo is used.
 
 ## OpenCode requirements
 
@@ -132,6 +135,18 @@ used.
 - OpenCode's workspace config supplies GitHub/Cloudflare/Dokploy MCP tools and
   its own subagents. Echo passes the session location (the new worktree) and
   the model variant (`low`/`high`/`max`).
+- **OpenCode dev compatibility:** before creating a session the bridge reads
+  `GET /api/info` (version/capabilities) and `GET /api/model`. If the
+  configured free model or a reasoning variant was renamed/removed by a dev
+  build, it resolves the nearest supported variant or falls back only to a
+  free `opencode` model (never `opencode-go` or a paid model). Wait/message
+  endpoints fall back between `/api/experimental/session/{id}/wait` and
+  `/api/session/{id}/wait` (and `/message`/`/messages`). Session message
+  parsing understands current dev-1640 shapes (assistant `content` text parts
+  + reasoning parts + `synthetic` prompts) and older V2 shapes.
+- Smoke-tested live against OpenCode dev `0.0.0-dev-1640` (model resolution,
+  worktree/session creation, prompt, completion, file change and session
+  cleanup).
 - Each job creates `echo/<slug>` and a worktree under
   `<repo parent>/.echo-worktrees/<repo>/<slug>` (override with
   `orchestrator_worktree_root` / `ECHO_WORKTREE_ROOT`).
@@ -189,7 +204,9 @@ $env:PYTHONPATH = "$PWD\src"
   tests/test_opencode_bridge.py `
   tests/test_orchestrator_transcript.py `
   tests/test_spanish_tts.py `
-  tests/test_orchestrator_integration.py
+  tests/test_orchestrator_service.py `
+  tests/test_orchestrator_integration.py `
+  tests/test_orchestrator_compat.py
 ```
 
 The upstream snapshot in this fork omits `scripts/`, `protocol/` and

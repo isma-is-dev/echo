@@ -6,6 +6,7 @@ router, registry, model policy and bridge stay independently testable.
 
 from __future__ import annotations
 
+import inspect
 import os
 import re
 from pathlib import Path
@@ -48,6 +49,7 @@ class OrchestratorService:
         self._opencode_provider = provider.strip() or os.environ.get("ECHO_OPENCODE_PROVIDER", "opencode").strip() or "opencode"
         model = (getattr(cfg, "orchestrator_opencode_model", "") if cfg is not None else "") or ""
         self._opencode_model = model.strip() or os.environ.get("ECHO_OPENCODE_MODEL", "deepseek-v4.1-flash-free").strip()
+        self.last_model_resolution: Any = None
 
     # ------------------------------------------------------------------ repos
     def _repo_from_path(self, raw_path: str | None) -> RepoConfig | None:
@@ -74,13 +76,15 @@ class OrchestratorService:
             found = self.registry.get(repo_hint) or self.registry.resolve(repo_hint)
             if found is not None:
                 return found
+        # An explicitly named repo in the sentence beats the foreground cwd:
+        # "hazme cambios en Atlas" while the terminal sits in another repo.
+        found = self.registry.resolve(instruction)
+        if found is not None:
+            return found
         for key in ("repo_path", "cwd", "path"):
             found = self._repo_from_path(ctx.get(key) if isinstance(ctx.get(key), str) else None)
             if found is not None:
                 return found
-        found = self.registry.resolve(instruction)
-        if found is not None:
-            return found
         found = self.registry.detect_from_context(ctx)
         if found is not None:
             return found
@@ -108,6 +112,47 @@ class OrchestratorService:
             "variant": level.value,
         }
 
+    async def resolve_opencode_model_ref(self, tier: ReasoningTier | str) -> dict[str, Any]:
+        """Return a model ref compatible with the running OpenCode dev service.
+
+        Static policy is checked first. When the bridge can query `/api/model`
+        (OpenCode dev renames free models/variants often), the desired model
+        and variant are resolved against the live catalog; the fallback is
+        limited to free models (never opencode-go or paid providers). If the
+        catalog is unavailable the static policy ref is used unchanged.
+        """
+        level = tier if isinstance(tier, ReasoningTier) else ReasoningTier(str(tier).lower())
+        base = self.opencode_model_ref(level)
+        bridge = self._bridge
+        if bridge is None:
+            try:
+                bridge = self._make_bridge()
+            except Exception:
+                return base
+        resolver = getattr(bridge, "resolve_model_ref", None)
+        if resolver is None:
+            return base
+        fallback_ids: list[str] = []
+        for model in getattr(self.policy, "free_models", ()) or ():
+            candidate = str(model).split("/", 1)[-1].strip()
+            if candidate and candidate not in fallback_ids:
+                fallback_ids.append(candidate)
+        try:
+            resolution = await resolver(
+                base,
+                fallback_ids=tuple(fallback_ids),
+                allow_any_free=True,
+            )
+        except Exception:
+            return base
+        self.last_model_resolution = resolution
+        model_ref = getattr(resolution, "model_ref", None)
+        if getattr(resolution, "available", False) and isinstance(model_ref, dict) and model_ref:
+            merged = dict(base)
+            merged.update(model_ref)
+            return merged
+        return base
+
     # ------------------------------------------------------------------ bridge
     def _make_bridge(self) -> OpenCodeBridge:
         if self._bridge is not None:
@@ -129,6 +174,7 @@ class OrchestratorService:
         tier: ReasoningTier | str,
         images: list[dict[str, Any]] | None = None,
         title: str = "",
+        model_ref: dict[str, Any] | None = None,
     ) -> CodeTaskRequest:
         level = tier if isinstance(tier, ReasoningTier) else ReasoningTier(str(tier).lower())
         ctx = dict(context or {})
@@ -150,7 +196,7 @@ class OrchestratorService:
             "title": title or _title_from_instruction(instruction),
             "base_branch": getattr(repo, "base_branch", "main") or "main",
             "branch": branch,
-            "model_ref": self.opencode_model_ref(level),
+            "model_ref": dict(model_ref) if model_ref else self.opencode_model_ref(level),
             "context": ctx,
             "images": list(images or []),
             "tier": level.value,
@@ -168,8 +214,16 @@ class OrchestratorService:
     async def start_task(self, request: CodeTaskRequest) -> CodeTask:
         return await self._make_bridge().start_task(request)
 
-    async def wait_task(self, task: CodeTask, timeout: float | None = None) -> CodeTask:
-        return await self._make_bridge().wait_task(task, timeout=timeout)
+    async def wait_task(self, task: CodeTask, timeout: float | None = None, on_progress=None) -> CodeTask:
+        bridge = self._make_bridge()
+        if on_progress is not None:
+            try:
+                accepts = "on_progress" in inspect.signature(bridge.wait_task).parameters
+            except (TypeError, ValueError):
+                accepts = False
+            if accepts:
+                return await bridge.wait_task(task, timeout=timeout, on_progress=on_progress)
+        return await bridge.wait_task(task, timeout=timeout)
 
     async def interrupt(self, session_id: str) -> bool:
         return await self._make_bridge().interrupt(session_id, resume=False)

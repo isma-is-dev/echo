@@ -37,11 +37,11 @@ def test_local_backend_routes_repo_change_to_code_tool():
         b = _connected_backend()
         await b.connect("", [ToolSpec("operate", "", {}), ToolSpec("code", "", {})])
         events = b.events()
-        await b.send_text("Hazme cambios en este repo: añade un botón de ajustes")
+        await b.send_text("Hazme cambios en el repo demo: añade un botón de ajustes")
         ev = await anext(events)
         assert ev.kind == "tool_call" and ev.name == "code"
         assert ev.args["op"] == "start"
-        assert "Hazme cambios en este repo" in ev.args["instruction"]
+        assert "Hazme cambios en el repo demo" in ev.args["instruction"]
         assert ev.args["tier"] in ("high", "max")
         await b.send_tool_result(ev.call_id, "code", {"ok": True, "summary": "Lanzado en segundo plano.", "active_count": 1})
         said = await anext(events)

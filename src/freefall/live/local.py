@@ -57,6 +57,27 @@ _CODE_STOP_RE = re.compile(
     re.I,
 )
 _GENERIC_STATUS_RE = re.compile(r"^\s*[¿¡]?\s*c[oó]mo\s+va(?:\s+(?:esto|eso|ello))?\s*[?!.]*\s*$", re.I)
+_VOICE_ON_RE = re.compile(
+    r"\b(?:modo\s+(?:llamada|voz|conversaci[oó]n)|activar\s+(?:la\s+)?voz|habla(?:me)?\s+en\s+voz\s+alta|call\s+mode|voice\s+mode)\b",
+    re.I,
+)
+_VOICE_OFF_RE = re.compile(
+    r"\b(?:modo\s+(?:texto|solo\s+texto|silencio|silencioso|sin\s+voz)|"
+    r"(?:pasa|pasar|pon|poner)\s+a\s+(?:modo\s+)?(?:texto|solo\s+texto|sin\s+voz)|"
+    r"desactivar\s+(?:la\s+)?voz|text\s+mode|silent\s+mode|voice\s+off)\b",
+    re.I,
+)
+_CONFIRM_YES_RE = re.compile(
+    r"^\s*(?:s[ií](?:\s*,?\s*(?:hazlo|adelante|confirmo|l[aá]nzalo|lanza|ok|vale|por\s+favor))?|"
+    r"confirmo|confirmar|adelante|hazlo|dale|l[aá]nzalo|yes(?:\s*,?\s*(?:do\s+it|go\s+ahead|confirm))?|"
+    r"go\s+ahead|do\s+it|confirm(?:ed)?|ok(?:ay)?)\s*[.!]*\s*$",
+    re.I,
+)
+_CONFIRM_NO_RE = re.compile(
+    r"^\s*(?:no(?:\s*,?\s*(?:cancela|mejor\s+no|no\s+lo\s+hagas))?|mejor\s+no|cancela(?:lo)?|"
+    r"no\s+lo\s+hagas|para|detente|cancel(?:\s*,?\s*(?:it|that))?|no\s+thanks?|never\s*mind)\s*[.!]*\s*$",
+    re.I,
+)
 
 
 _SELF_CTRL_PATTERNS: list[tuple[str, str]] = [
@@ -273,6 +294,7 @@ class LocalLiveBackend:
         self.orchestrator_enabled = bool(orchestrator_enabled)
         self.call_mode = bool(call_mode)
         self._code_active = False
+        self._pending_code: dict | None = None
         self._pre_transcribe_mode = initial_mode if initial_mode is not InteractionMode.TRANSCRIBE else InteractionMode.ACTIVE
         # The Live agent (set by it): hold(), steer(), stop_task(),
         # open_confirm(), voice_confirm(), recent_steps().
@@ -814,6 +836,16 @@ class LocalLiveBackend:
             await self._q.put(LiveEvent("transcript_in", text=goal, final=True))
             await self._q.put(LiveEvent("turn_complete"))
             return
+        if self._pending_code is not None:
+            pending, self._pending_code = self._pending_code, None
+            if _CONFIRM_YES_RE.match(goal.strip()):
+                self._goal, self._tries, self._busy = pending["goal"], 0, True
+                await self._call("code", pending["args"])
+                return
+            if _CONFIRM_NO_RE.match(goal.strip()):
+                await self._say("Vale, no lanzo la tarea.", done=True)
+                return
+            # Any other request discards the unconfirmed task and runs normally.
         self_action = classify_self_control(goal)
         if self_action is not None:
             await self._handle_self_control(self_action)
@@ -941,6 +973,17 @@ class LocalLiveBackend:
         unchanged; only background code jobs, transcription and ambient ignore
         are intercepted here.
         """
+        if _VOICE_OFF_RE.search(goal):
+            self.call_mode = False
+            if self.router.mode is InteractionMode.CALL:
+                self.router.set_mode(InteractionMode.ACTIVE)
+            await self._say("Voz desactivada. Respondo en texto.", done=True)
+            return True
+        if _VOICE_ON_RE.search(goal):
+            self.call_mode = True
+            self.router.set_mode(InteractionMode.CALL)
+            await self._say("Modo llamada activado.", done=True)
+            return True
         mode = self.router.mode_command(goal)
         if mode is not None:
             if mode is InteractionMode.TRANSCRIBE:
@@ -951,6 +994,8 @@ class LocalLiveBackend:
                 await self._say("Vale, estoy transcribiendo. Di 'deja de transcribir' para terminar.")
                 return True
             self.router.set_mode(mode)
+            if mode is InteractionMode.CALL:
+                self.call_mode = True
             await self._say(f"Modo {mode.value}.", done=True)
             return True
         ctx = self._orchestrator_context()
@@ -975,7 +1020,6 @@ class LocalLiveBackend:
             await self._say("Vale, estoy transcribiendo. Di 'deja de transcribir' para terminar.")
             return True
         if decision.route is Route.SUBAGENT:
-            self._goal, self._tries, self._busy = goal, 0, True
             args = {
                 "op": "start",
                 "instruction": goal,
@@ -985,7 +1029,15 @@ class LocalLiveBackend:
             if decision.repo:
                 args["repo"] = decision.repo
             if decision.needs_confirmation:
-                args["needs_confirmation"] = True
+                # Never deploy/push/delete from a single spoken sentence:
+                # remember it and wait for an explicit yes/no next turn.
+                self._pending_code = {"goal": goal, "args": args}
+                self._busy = False
+                if self.host is not None:
+                    self.host.hold(False)
+                await self._say("Esto puede desplegar o cambiar cosas delicadas. ¿Lo lanzo? Di sí o no.", done=True)
+                return True
+            self._goal, self._tries, self._busy = goal, 0, True
             await self._call("code", args)
             return True
         return False
